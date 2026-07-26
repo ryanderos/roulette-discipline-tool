@@ -1,0 +1,808 @@
+<!--
+================================================================================
+  OUTIL DE DISCIPLINE & GESTION DE BANKROLL — ROULETTE (usage éducatif)
+================================================================================
+
+  OBJECTIF
+  --------
+  Outil éducatif de gestion de risque et de discipline pour la roulette.
+  Il NE PRÉDIT RIEN. La roulette est un jeu à espérance mathématique NÉGATIVE
+  et chaque tirage est INDÉPENDANT des précédents (l'idée qu'un numéro serait
+  "dû" est la sophisme du joueur / gambler's fallacy). Le seul levier réel du
+  joueur est la DISCIPLINE : fixer un budget, un stop-loss, un stop-win, et s'y
+  tenir. Cet outil aide uniquement à tenir cette discipline.
+
+  ARBORESCENCE DU REPO
+  --------------------
+  roulette-discipline-tool/
+    ├── index.html   (ce fichier — application autonome, zéro dépendance)
+    └── README.md    (objectif éducatif + avertissement + lien du site)
+
+  STACK
+  -----
+  HTML/CSS/JS vanilla, fichier unique, aucune dépendance CDN, aucun build step.
+  Persistance via localStorage. Graphique via Canvas natif.
+
+  MODÈLE DE DONNÉES (objet `state`, sérialisé en JSON dans localStorage)
+  ---------------------------------------------------------------------
+  state = {
+    version: 1,
+    config: {
+      budget: number,        // 20..50 €, défaut 20
+      miseUnitaire: number,  // mise de base € (défaut 1)
+      objectifTour: number,  // petit gain sécurisé visé par tour € (défaut 0.5)
+      stopLossPct: number,   // % du budget (défaut 30) -> seuil = budget*(1-0.30)
+      stopWinPct: number,    // % du budget (défaut 20) -> seuil = budget*(1+0.20)
+      strategie: 'fixe' | 'dalembert' | 'martingale', // défaut 'fixe'
+    },
+    bankroll: number,        // solde courant €
+    depart: number,          // budget de départ (référence stop-loss/win)
+    miseCourante: number,    // mise recommandée au prochain tour (progressions)
+    tours: [                 // journal de session
+      { n:int, type:'gain'|'perte', mise:number, delta:number, solde:number, ts:int }
+    ],
+    stats: {                 // OPTIONNEL — purement descriptif, aucune valeur prédictive
+      compteurs: {0..36: int},  // fréquences observées (jusqu'à 500 résultats)
+      totalObserves: int,
+    },
+    historique: [int],       // ~20 derniers numéros (0..36), optionnel
+    locked: null | 'loss' | 'win', // session bloquée (stop atteint)
+    startedAt: int,
+  }
+
+  FONCTIONS PRINCIPALES
+  ---------------------
+  - loadState / saveState / defaultState : persistance + init robuste
+  - seuilStopLoss / seuilStopWin : calcul des seuils bloquants
+  - checkStops : détecte stop-loss / stop-win (gère l'atteinte SIMULTANÉE)
+  - recommanderMise : moteur de mise (fixe / D'Alembert doux / Martingale)
+  - enregistrerTour(type) : applique gain/perte, met à jour bankroll & progression
+  - parseNumeros : parse une liste de numéros, ignore invalides (hors 0-36)
+  - ajouterHistorique / dedupHistorique : historique court, gère doublons
+  - chaudFroid : classement fréquences (descriptif, NON prédictif)
+  - dessinerGraphique : courbe d'évolution bankroll (Canvas)
+  - exportJSON / importJSON : sauvegarde/restauration (gère JSON corrompu)
+  - render : rafraîchit toute l'UI depuis `state`
+
+  CAS LIMITES GÉRÉS
+  -----------------
+  budget épuisé (bankroll<=0), numéro invalide, doublons historique,
+  absence totale de données (mode bankroll pure), stop-loss & stop-win
+  simultanés, rechargement page (localStorage), import JSON corrompu.
+================================================================================
+-->
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Outil de Discipline — Roulette (éducatif)</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --panel2: #1e222b;
+    --border: #2a2f3a;
+    --text: #e8eaed;
+    --muted: #9aa3b2;
+    --vert: #2ecc71;
+    --rouge: #e74c3c;
+    --jaune: #f1c40f;
+    --accent: #4aa3ff;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    line-height: 1.5;
+  }
+  a { color: var(--accent); }
+  .wrap { max-width: 1000px; margin: 0 auto; padding: 16px; }
+
+  /* Bandeau d'avertissement permanent */
+  .banner {
+    position: sticky; top: 0; z-index: 50;
+    background: linear-gradient(90deg, #2a1d05, #3a2708);
+    border-bottom: 1px solid var(--jaune);
+    color: #ffe9a8;
+    font-size: 13px; padding: 10px 16px; text-align: center;
+  }
+  .banner strong { color: var(--jaune); }
+
+  header.hero { padding: 18px 0 6px; }
+  header.hero h1 { margin: 0 0 4px; font-size: 22px; }
+  header.hero p { margin: 0; color: var(--muted); font-size: 14px; }
+
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 760px) { .grid { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 12px; padding: 16px; margin-bottom: 16px;
+  }
+  .card h2 { margin: 0 0 12px; font-size: 15px; letter-spacing: .3px; text-transform: uppercase; color: var(--muted); }
+  .card h2 .tag { font-size: 10px; background: var(--panel2); color: var(--muted); padding: 2px 6px; border-radius: 6px; margin-left: 6px; text-transform: none; letter-spacing: 0; }
+
+  label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
+  input[type="number"], input[type="text"], select, textarea {
+    width: 100%; background: var(--panel2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px; padding: 9px 10px; font-size: 14px;
+    font-family: inherit;
+  }
+  textarea { resize: vertical; min-height: 60px; }
+  input[type="range"] { width: 100%; accent-color: var(--vert); }
+  .row { display: flex; gap: 10px; }
+  .row > * { flex: 1; }
+  .hint { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+  button {
+    cursor: pointer; border: 1px solid var(--border); background: var(--panel2);
+    color: var(--text); border-radius: 8px; padding: 10px 14px; font-size: 14px; font-weight: 600;
+    font-family: inherit; transition: filter .12s ease;
+  }
+  button:hover { filter: brightness(1.15); }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  .btn-gain { background: var(--vert); border-color: var(--vert); color: #06331b; }
+  .btn-perte { background: var(--rouge); border-color: var(--rouge); color: #3a0d08; }
+  .btn-ghost { background: transparent; }
+  .btn-full { width: 100%; }
+
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+  @media (max-width: 560px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+  .kpi { background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; text-align: center; }
+  .kpi .v { font-size: 20px; font-weight: 700; }
+  .kpi .l { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; margin-top: 2px; }
+
+  .reco {
+    background: var(--panel2); border: 1px solid var(--border); border-left: 4px solid var(--vert);
+    border-radius: 10px; padding: 14px; margin-bottom: 12px;
+  }
+  .reco .big { font-size: 24px; font-weight: 800; color: var(--vert); }
+  .reco .lbl { font-size: 12px; color: var(--muted); }
+
+  .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 8px; }
+
+  .lock {
+    display: none; border-radius: 10px; padding: 16px; margin-bottom: 12px; text-align: center; font-weight: 700;
+  }
+  .lock.show { display: block; }
+  .lock.loss { background: rgba(231,76,60,.12); border: 1px solid var(--rouge); color: #ffb4ab; }
+  .lock.win { background: rgba(46,204,113,.12); border: 1px solid var(--vert); color: #a9f0c8; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 6px 8px; text-align: right; border-bottom: 1px solid var(--border); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; }
+  .t-gain { color: var(--vert); }
+  .t-perte { color: var(--rouge); }
+  .scrolly { max-height: 260px; overflow-y: auto; }
+
+  canvas { width: 100%; height: auto; background: var(--panel2); border: 1px solid var(--border); border-radius: 10px; display: block; }
+
+  .warn-strat {
+    display: none; background: rgba(241,196,15,.1); border: 1px solid var(--jaune);
+    color: #ffe9a8; border-radius: 8px; padding: 10px; font-size: 13px; margin-top: 8px;
+  }
+  .warn-strat.show { display: block; }
+
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip { background: var(--panel2); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; font-size: 12px; }
+  .chip.hot { border-color: var(--rouge); color: #ffb4ab; }
+  .chip.cold { border-color: var(--accent); color: #bcd9ff; }
+
+  .hist { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 8px; }
+  .num { width: 30px; height: 30px; border-radius: 6px; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700; }
+  .num.red { background: #7a1c14; } .num.black { background: #23262e; } .num.green { background: #0e5c33; }
+
+  .toolbar { display: flex; gap: 10px; flex-wrap: wrap; }
+  .toolbar button { flex: 1; min-width: 130px; }
+  .footnote { color: var(--muted); font-size: 12px; margin-top: 18px; text-align: center; padding-bottom: 24px; }
+  .sr-hidden { display: none; }
+  code.inline { background: var(--panel2); padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+</style>
+
+<div class="banner">
+  ⚠️ <strong>Avertissement éducatif</strong> — La roulette est un jeu à <strong>espérance mathématique négative</strong> :
+  sur la durée, le casino gagne toujours. Chaque tirage est <strong>indépendant</strong> (aucun numéro n'est « dû »).
+  Cet outil <strong>ne prédit rien</strong> et n'offre aucun avantage — il aide seulement à tenir une discipline de budget.
+</div>
+
+<div class="wrap">
+  <header class="hero">
+    <h1>🎯 Outil de Discipline — Roulette</h1>
+    <p>Gestion de bankroll & stop-loss / stop-win. Objectif : <strong>petits gains sécurisés</strong> et arrêt discipliné, pas de gros paris risqués.</p>
+  </header>
+
+  <!-- Verrous stop-loss / stop-win -->
+  <div id="lockLoss" class="lock loss">🛑 STOP-LOSS ATTEINT — La session est verrouillée. Arrêtez-vous. Cliquez « Nouvelle session » pour repartir.</div>
+  <div id="lockWin" class="lock win">✅ STOP-WIN ATTEINT — Objectif atteint, sécurisez vos gains. Session verrouillée. Cliquez « Nouvelle session ».</div>
+
+  <div class="grid">
+    <!-- ============ CONFIGURATION ============ -->
+    <div class="card">
+      <h2>1. Configuration de session</h2>
+
+      <label for="budget">Budget de session : <strong><span id="budgetVal">20</span> €</strong></label>
+      <input type="range" id="budget" min="20" max="50" step="1" value="20" />
+      <div class="hint">Budget total que vous acceptez de risquer ce soir (20–50 €).</div>
+
+      <div class="row">
+        <div>
+          <label for="miseUnitaire">Mise unitaire (€)</label>
+          <input type="number" id="miseUnitaire" min="0.1" step="0.1" value="1" />
+        </div>
+        <div>
+          <label for="objectifTour">Gain visé / tour (€)</label>
+          <input type="number" id="objectifTour" min="0.1" step="0.1" value="0.5" />
+        </div>
+      </div>
+      <div class="hint">Petit gain sécurisé par tour recommandé : 0,50–1 €.</div>
+
+      <div class="row">
+        <div>
+          <label for="stopLoss">Stop-loss (−%)</label>
+          <input type="number" id="stopLoss" min="5" max="90" step="1" value="30" />
+        </div>
+        <div>
+          <label for="stopWin">Stop-win (+%)</label>
+          <input type="number" id="stopWin" min="5" max="200" step="1" value="20" />
+        </div>
+      </div>
+      <div class="hint">Défaut : arrêt à −30 % du budget (perte) et +20 % (gain).</div>
+
+      <label for="strategie">Stratégie de mise</label>
+      <select id="strategie">
+        <option value="fixe" selected>Mise fixe (recommandé)</option>
+        <option value="dalembert">D'Alembert doux</option>
+        <option value="martingale">Martingale (déconseillée)</option>
+      </select>
+      <div id="warnStrat" class="warn-strat">
+        ⚠️ <strong>Martingale = risque de ruine élevé.</strong> Elle double la mise après chaque perte :
+        quelques pertes consécutives épuisent tout le budget et se heurtent aux limites de table.
+        Elle <strong>ne change pas</strong> l'espérance négative du jeu. <em>HYPOTHÈSE NON VÉRIFIÉE</em> qu'elle procure un avantage — elle n'en procure aucun.
+      </div>
+
+      <button id="btnAppliquer" class="btn-full" style="margin-top:14px;background:var(--accent);border-color:var(--accent);color:#04213f;">
+        Démarrer / appliquer la session
+      </button>
+    </div>
+
+    <!-- ============ TOUR EN COURS ============ -->
+    <div class="card">
+      <h2>2. Tour en cours</h2>
+
+      <div class="kpis" style="margin-bottom:14px;">
+        <div class="kpi"><div class="v" id="kBankroll">—</div><div class="l">Bankroll</div></div>
+        <div class="kpi"><div class="v" id="kResultat">—</div><div class="l">Résultat</div></div>
+        <div class="kpi"><div class="v" id="kStopL">—</div><div class="l">Seuil perte</div></div>
+        <div class="kpi"><div class="v" id="kStopW">—</div><div class="l">Seuil gain</div></div>
+      </div>
+
+      <div class="reco">
+        <div class="lbl">Mise recommandée ce tour</div>
+        <div class="big" id="recoMise">—</div>
+        <div class="lbl" id="recoStrat">—</div>
+      </div>
+
+      <div class="hint">Saisissez le résultat réel de votre tour (100 % manuel) :</div>
+      <div class="actions">
+        <button id="btnGain" class="btn-gain">✔ Tour gagné</button>
+        <button id="btnPerte" class="btn-perte">✘ Tour perdu</button>
+      </div>
+      <button id="btnAnnuler" class="btn-ghost btn-full" style="margin-top:10px;">↶ Annuler le dernier tour</button>
+    </div>
+  </div>
+
+  <!-- ============ STATS OPTIONNELLES ============ -->
+  <div class="card">
+    <h2>3. Statistiques (optionnel) <span class="tag">descriptif — sans valeur prédictive</span></h2>
+    <div class="grid">
+      <div>
+        <label for="numeros">Import de résultats passés (jusqu'à 500 numéros, séparés par des virgules)</label>
+        <textarea id="numeros" placeholder="ex. 12, 0, 35, 3, 26, 18 …"></textarea>
+        <div class="hint">Les valeurs hors 0–36 sont ignorées automatiquement. Champ totalement optionnel.</div>
+        <button id="btnStats" class="btn-ghost" style="margin-top:8px;">Calculer chaud / froid</button>
+      </div>
+      <div>
+        <label for="histInput">Historique court — derniers numéros (max ~20)</label>
+        <input type="text" id="histInput" placeholder="ex. 7, 22, 0, 14" />
+        <div class="hint">Ajout à l'historique ; doublons consécutifs signalés. Optionnel.</div>
+        <button id="btnHist" class="btn-ghost" style="margin-top:8px;">Ajouter à l'historique</button>
+        <div class="hist" id="histView"></div>
+      </div>
+    </div>
+    <div id="chaudFroid" style="margin-top:12px;"></div>
+    <div class="hint" style="margin-top:10px;">
+      ⚠️ <strong>Rappel :</strong> « chaud/froid » décrit seulement le passé observé. Cela n'a <strong>aucune valeur prédictive</strong> : le prochain tirage reste indépendant et équiprobable.
+    </div>
+  </div>
+
+  <!-- ============ JOURNAL + GRAPHIQUE ============ -->
+  <div class="card">
+    <h2>4. Journal de session</h2>
+    <canvas id="chart" width="900" height="220" aria-label="Évolution de la bankroll"></canvas>
+    <div class="scrolly" style="margin-top:12px;">
+      <table>
+        <thead><tr><th>#</th><th>Type</th><th>Mise (€)</th><th>Δ (€)</th><th>Solde (€)</th></tr></thead>
+        <tbody id="journal"><tr><td colspan="5" style="text-align:center;color:var(--muted);">Aucun tour enregistré — mode bankroll pure.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- ============ OUTILS ============ -->
+  <div class="card">
+    <h2>5. Sauvegarde & session</h2>
+    <div class="toolbar">
+      <button id="btnExport" class="btn-ghost">⬇ Exporter (JSON)</button>
+      <button id="btnImport" class="btn-ghost">⬆ Importer (JSON)</button>
+      <button id="btnNouvelle" class="btn-ghost">🔄 Nouvelle session</button>
+    </div>
+    <input type="file" id="fileImport" accept="application/json,.json" class="sr-hidden" />
+    <div class="hint" style="margin-top:8px;">Sauvegarde automatique dans ce navigateur (localStorage). Exemple de démo éventuel : toujours <strong>« EXEMPLE FICTIF »</strong>.</div>
+  </div>
+
+  <div class="footnote">
+    Outil éducatif de discipline — aucune connexion à un casino, aucune donnée réelle, aucune prédiction. Jouez avec modération. En cas de difficulté liée au jeu (France) : <strong>09 74 75 13 13</strong> (Joueurs Info Service, appel non surtaxé).
+  </div>
+</div>
+
+<script>
+"use strict";
+(function () {
+  var STORAGE_KEY = "roulette-discipline-tool.v1";
+  var RED = {1:1,3:1,5:1,7:1,9:1,12:1,14:1,16:1,18:1,19:1,21:1,23:1,25:1,27:1,30:1,32:1,34:1,36:1};
+
+  // ---------- Modèle ----------
+  function defaultState() {
+    return {
+      version: 1,
+      config: { budget: 20, miseUnitaire: 1, objectifTour: 0.5, stopLossPct: 30, stopWinPct: 20, strategie: "fixe" },
+      bankroll: 20,
+      depart: 20,
+      miseCourante: 1,
+      tours: [],
+      stats: { compteurs: {}, totalObserves: 0 },
+      historique: [],
+      locked: null,
+      startedAt: Date.now()
+    };
+  }
+
+  var state = loadState();
+
+  function loadState() {
+    try {
+      var raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return defaultState();
+      var s = JSON.parse(raw);
+      return sanitize(s);
+    } catch (e) {
+      console.warn("localStorage illisible, réinitialisation :", e);
+      return defaultState();
+    }
+  }
+
+  // Fusionne un objet potentiellement incomplet/corrompu avec les valeurs par défaut.
+  function sanitize(s) {
+    var d = defaultState();
+    if (!s || typeof s !== "object") return d;
+    var out = d;
+    if (s.config && typeof s.config === "object") {
+      out.config.budget = clamp(num(s.config.budget, 20), 20, 50);
+      out.config.miseUnitaire = Math.max(0.1, num(s.config.miseUnitaire, 1));
+      out.config.objectifTour = Math.max(0.1, num(s.config.objectifTour, 0.5));
+      out.config.stopLossPct = clamp(num(s.config.stopLossPct, 30), 5, 90);
+      out.config.stopWinPct = clamp(num(s.config.stopWinPct, 20), 5, 200);
+      out.config.strategie = ["fixe","dalembert","martingale"].indexOf(s.config.strategie) >= 0 ? s.config.strategie : "fixe";
+    }
+    out.depart = num(s.depart, out.config.budget);
+    out.bankroll = num(s.bankroll, out.depart);
+    out.miseCourante = Math.max(0.1, num(s.miseCourante, out.config.miseUnitaire));
+    out.tours = Array.isArray(s.tours) ? s.tours.filter(validTour) : [];
+    out.historique = Array.isArray(s.historique) ? s.historique.filter(function(n){ return isNum036(n); }).slice(-20) : [];
+    out.locked = (s.locked === "loss" || s.locked === "win") ? s.locked : null;
+    out.startedAt = num(s.startedAt, Date.now());
+    if (s.stats && typeof s.stats === "object" && s.stats.compteurs && typeof s.stats.compteurs === "object") {
+      var total = 0, c = {};
+      for (var k in s.stats.compteurs) {
+        var kn = parseInt(k, 10);
+        if (isNum036(kn)) { var v = Math.max(0, num(s.stats.compteurs[k], 0)|0); c[kn] = v; total += v; }
+      }
+      out.stats.compteurs = c; out.stats.totalObserves = total;
+    }
+    return out;
+  }
+
+  function validTour(t) {
+    return t && (t.type === "gain" || t.type === "perte") &&
+      typeof t.mise === "number" && typeof t.delta === "number" && typeof t.solde === "number";
+  }
+  function num(v, def) { var n = parseFloat(v); return isFinite(n) ? n : def; }
+  function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
+  function isNum036(n) { return typeof n === "number" && isFinite(n) && n >= 0 && n <= 36 && Math.floor(n) === n; }
+  function money(n) { return (Math.round(n * 100) / 100).toFixed(2) + " €"; }
+
+  function saveState() {
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); }
+    catch (e) { console.warn("Sauvegarde impossible :", e); }
+  }
+
+  // ---------- Seuils & stops ----------
+  function seuilStopLoss() { return state.depart * (1 - state.config.stopLossPct / 100); }
+  function seuilStopWin() { return state.depart * (1 + state.config.stopWinPct / 100); }
+
+  // Gère l'atteinte SIMULTANÉE : la sécurité (stop-loss) prime, puis budget épuisé.
+  function checkStops() {
+    var atLoss = state.bankroll <= seuilStopLoss() || state.bankroll <= 0;
+    var atWin = state.bankroll >= seuilStopWin();
+    if (atLoss && atWin) { state.locked = "loss"; }      // priorité protection capital
+    else if (atLoss) { state.locked = "loss"; }
+    else if (atWin) { state.locked = "win"; }
+    else { state.locked = null; }
+  }
+
+  // ---------- Moteur de mise ----------
+  // Aucune stratégie ne modifie l'espérance négative : progressions = pure gestion de trésorerie.
+  function recommanderMise() {
+    var base = state.config.miseUnitaire;
+    var mise = state.miseCourante;
+    if (state.config.strategie === "fixe") mise = base;
+    // pour D'Alembert & Martingale, miseCourante est mis à jour dans enregistrerTour
+    mise = Math.max(0.1, mise);
+    // Ne jamais recommander de miser plus que la bankroll disponible.
+    if (mise > state.bankroll) mise = Math.max(0, state.bankroll);
+    return Math.round(mise * 100) / 100;
+  }
+
+  function libelleStrat() {
+    switch (state.config.strategie) {
+      case "fixe": return "Mise fixe — la plus prudente. Aucune progression.";
+      case "dalembert": return "D'Alembert doux — +1 unité après une perte, −1 après un gain. Progression douce.";
+      case "martingale": return "Martingale — ⚠️ mise doublée après chaque perte. Risque de ruine élevé.";
+    }
+    return "";
+  }
+
+  // ---------- Enregistrement d'un tour ----------
+  function enregistrerTour(type) {
+    if (state.locked) return;
+    if (state.bankroll <= 0) { render(); return; } // budget épuisé : rien à miser
+    var mise = recommanderMise();
+    if (mise <= 0) { render(); return; }
+    // Paiement 1:1 sur une mise à chance simple (rouge/noir, pair/impair) — le mode
+    // le plus prudent, cohérent avec l'objectif de petit gain sécurisé par tour.
+    var delta = type === "gain" ? mise : -mise;
+    state.bankroll = Math.round((state.bankroll + delta) * 100) / 100;
+    if (state.bankroll < 0) state.bankroll = 0;
+
+    // progression pour prochain tour
+    var base = state.config.miseUnitaire;
+    if (state.config.strategie === "dalembert") {
+      state.miseCourante = type === "perte" ? state.miseCourante + base : Math.max(base, state.miseCourante - base);
+    } else if (state.config.strategie === "martingale") {
+      state.miseCourante = type === "perte" ? state.miseCourante * 2 : base;
+    } else {
+      state.miseCourante = base;
+    }
+
+    state.tours.push({
+      n: state.tours.length + 1, type: type, mise: mise,
+      delta: Math.round(delta * 100) / 100, solde: state.bankroll, ts: Date.now()
+    });
+    checkStops();
+    saveState();
+    render();
+  }
+
+  function annulerDernier() {
+    if (!state.tours.length) return;
+    state.tours.pop();
+    // recalcul complet depuis le départ (robuste)
+    state.bankroll = state.depart;
+    state.miseCourante = state.config.miseUnitaire;
+    var base = state.config.miseUnitaire;
+    for (var i = 0; i < state.tours.length; i++) {
+      var t = state.tours[i];
+      // la mise et le delta d'origine sont conservés ; on ne recalcule que le solde cumulé
+      state.bankroll = Math.round((state.bankroll + t.delta) * 100) / 100;
+      if (state.bankroll < 0) state.bankroll = 0;
+      t.solde = state.bankroll;
+      if (state.config.strategie === "dalembert") {
+        state.miseCourante = t.type === "perte" ? state.miseCourante + base : Math.max(base, state.miseCourante - base);
+      } else if (state.config.strategie === "martingale") {
+        state.miseCourante = t.type === "perte" ? state.miseCourante * 2 : base;
+      } else { state.miseCourante = base; }
+    }
+    checkStops();
+    saveState();
+    render();
+  }
+
+  // ---------- Stats descriptives ----------
+  function parseNumeros(str) {
+    var out = [], ignored = 0;
+    if (!str) return { nums: out, ignored: 0 };
+    var parts = String(str).split(/[\s,;]+/);
+    for (var i = 0; i < parts.length; i++) {
+      if (parts[i] === "") continue;
+      var n = parseInt(parts[i], 10);
+      if (isNum036(n)) out.push(n); else ignored++;
+      if (out.length >= 500) break;
+    }
+    return { nums: out, ignored: ignored };
+  }
+
+  function calculerStats() {
+    var res = parseNumeros(document.getElementById("numeros").value);
+    var c = {};
+    for (var i = 0; i < res.nums.length; i++) c[res.nums[i]] = (c[res.nums[i]] || 0) + 1;
+    state.stats.compteurs = c;
+    state.stats.totalObserves = res.nums.length;
+    saveState();
+    renderChaudFroid(res.ignored);
+  }
+
+  function renderChaudFroid(ignored) {
+    var box = document.getElementById("chaudFroid");
+    var total = state.stats.totalObserves;
+    if (!total) { box.innerHTML = '<div class="hint">Aucune statistique — l\'outil fonctionne parfaitement sans (mode bankroll pure).</div>'; return; }
+    var arr = [];
+    for (var n = 0; n <= 36; n++) arr.push({ n: n, c: state.stats.compteurs[n] || 0 });
+    var byFreq = arr.slice().sort(function (a, b) { return b.c - a.c; });
+    var hot = byFreq.slice(0, 5).filter(function (x) { return x.c > 0; });
+    var cold = byFreq.slice().reverse().slice(0, 5);
+    var html = '<div class="hint"><strong>' + total + '</strong> résultats analysés' + (ignored ? ' (' + ignored + ' valeur(s) invalide(s) ignorée(s))' : '') + ' — <em>descriptif du passé, sans aucune valeur prédictive</em>.</div>';
+    html += '<div class="chips"><span class="hint">Plus fréquents :</span>';
+    hot.forEach(function (x) { html += '<span class="chip hot">' + x.n + ' — ' + x.c + '×</span>'; });
+    html += '</div><div class="chips"><span class="hint">Moins fréquents :</span>';
+    cold.forEach(function (x) { html += '<span class="chip cold">' + x.n + ' — ' + x.c + '×</span>'; });
+    html += '</div>';
+    box.innerHTML = html;
+  }
+
+  // ---------- Historique court ----------
+  function ajouterHistorique() {
+    var res = parseNumeros(document.getElementById("histInput").value);
+    if (!res.nums.length) { flashHint("histView", "Aucun numéro valide (attendu 0–36)."); return; }
+    var dupWarn = false;
+    for (var i = 0; i < res.nums.length; i++) {
+      var last = state.historique[state.historique.length - 1];
+      if (last === res.nums[i]) dupWarn = true;   // doublon consécutif signalé
+      state.historique.push(res.nums[i]);
+    }
+    if (state.historique.length > 20) state.historique = state.historique.slice(-20);
+    document.getElementById("histInput").value = "";
+    saveState();
+    renderHistorique(dupWarn);
+  }
+
+  function renderHistorique(dupWarn) {
+    var box = document.getElementById("histView");
+    if (!state.historique.length) { box.innerHTML = '<span class="hint">Historique vide (optionnel).</span>'; return; }
+    var html = "";
+    for (var i = 0; i < state.historique.length; i++) {
+      var n = state.historique[i];
+      var cls = n === 0 ? "green" : (RED[n] ? "red" : "black");
+      html += '<div class="num ' + cls + '">' + n + '</div>';
+    }
+    if (dupWarn) html += '<span class="hint" style="width:100%;color:var(--jaune);">⚠️ Doublon consécutif détecté (rappel : sans incidence sur le prochain tirage).</span>';
+    box.innerHTML = html;
+  }
+
+  function flashHint(id, msg) {
+    var box = document.getElementById(id);
+    box.innerHTML = '<span class="hint" style="color:var(--jaune);">' + msg + '</span>';
+  }
+
+  // ---------- Graphique Canvas ----------
+  function dessinerGraphique() {
+    var cv = document.getElementById("chart");
+    var ctx = cv.getContext("2d");
+    var W = cv.width, H = cv.height, pad = 34;
+    ctx.clearRect(0, 0, W, H);
+
+    var pts = [{ solde: state.depart }].concat(state.tours);
+    var vals = pts.map(function (p) { return p.solde; });
+    var lo = Math.min.apply(null, vals.concat([seuilStopLoss()]));
+    var hi = Math.max.apply(null, vals.concat([seuilStopWin()]));
+    if (lo === hi) { lo -= 1; hi += 1; }
+    var span = hi - lo;
+
+    function X(i) { return pad + (W - pad * 2) * (pts.length <= 1 ? 0 : i / (pts.length - 1)); }
+    function Y(v) { return H - pad - (H - pad * 2) * ((v - lo) / span); }
+
+    // grille + seuils
+    ctx.strokeStyle = "#2a2f3a"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(pad, H - pad); ctx.lineTo(W - pad, H - pad); ctx.stroke();
+
+    function ligneSeuil(v, color, label) {
+      var y = Y(v);
+      ctx.strokeStyle = color; ctx.setLineDash([5, 4]); ctx.globalAlpha = .8;
+      ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(W - pad, y); ctx.stroke();
+      ctx.setLineDash([]); ctx.globalAlpha = 1;
+      ctx.fillStyle = color; ctx.font = "11px sans-serif"; ctx.textAlign = "left";
+      ctx.fillText(label + " " + (Math.round(v * 100) / 100) + "€", pad + 4, y - 3);
+    }
+    ligneSeuil(seuilStopWin(), "#2ecc71", "stop-win");
+    ligneSeuil(seuilStopLoss(), "#e74c3c", "stop-loss");
+    // ligne départ
+    var yd = Y(state.depart);
+    ctx.strokeStyle = "#4aa3ff"; ctx.setLineDash([2, 3]); ctx.globalAlpha = .5;
+    ctx.beginPath(); ctx.moveTo(pad, yd); ctx.lineTo(W - pad, yd); ctx.stroke();
+    ctx.setLineDash([]); ctx.globalAlpha = 1;
+
+    // courbe bankroll
+    ctx.strokeStyle = "#e8eaed"; ctx.lineWidth = 2; ctx.beginPath();
+    for (var i = 0; i < pts.length; i++) {
+      var x = X(i), y = Y(pts[i].solde);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    for (var j = 0; j < pts.length; j++) {
+      var last = j === pts.length - 1;
+      ctx.fillStyle = state.bankroll >= state.depart ? "#2ecc71" : "#e74c3c";
+      ctx.beginPath(); ctx.arc(X(j), Y(pts[j].solde), last ? 4 : 2.5, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+
+  // ---------- Export / Import ----------
+  function exportJSON() {
+    var data = JSON.stringify(state, null, 2);
+    var blob = new Blob([data], { type: "application/json" });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url; a.download = "session-roulette-" + new Date().toISOString().slice(0, 10) + ".json";
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(function () { URL.revokeObjectURL(url); }, 500);
+  }
+
+  function importJSON(file) {
+    var reader = new FileReader();
+    reader.onload = function (e) {
+      try {
+        var parsed = JSON.parse(e.target.result);
+        state = sanitize(parsed);   // sanitize gère tout champ manquant/corrompu
+        checkStops();
+        saveState();
+        syncControls();
+        render();
+        alert("Session importée avec succès.");
+      } catch (err) {
+        alert("⚠️ Fichier JSON invalide ou corrompu — import annulé. La session actuelle est conservée.");
+        console.warn("Import échoué :", err);
+      }
+    };
+    reader.onerror = function () { alert("⚠️ Lecture du fichier impossible."); };
+    reader.readAsText(file);
+  }
+
+  // ---------- Application config ----------
+  function appliquerConfig() {
+    var budget = clamp(num(document.getElementById("budget").value, 20), 20, 50);
+    var mu = Math.max(0.1, num(document.getElementById("miseUnitaire").value, 1));
+    var obj = Math.max(0.1, num(document.getElementById("objectifTour").value, 0.5));
+    var sl = clamp(num(document.getElementById("stopLoss").value, 30), 5, 90);
+    var sw = clamp(num(document.getElementById("stopWin").value, 20), 5, 200);
+    var strat = document.getElementById("strategie").value;
+
+    var toursExist = state.tours.length > 0;
+    if (toursExist) {
+      if (!confirm("Appliquer une nouvelle configuration réinitialise la session en cours (journal + bankroll). Continuer ?")) return;
+    }
+    state.config = { budget: budget, miseUnitaire: mu, objectifTour: obj, stopLossPct: sl, stopWinPct: sw, strategie: strat };
+    state.depart = budget;
+    state.bankroll = budget;
+    state.miseCourante = mu;
+    state.tours = [];
+    state.locked = null;
+    state.startedAt = Date.now();
+    checkStops();
+    saveState();
+    render();
+  }
+
+  function nouvelleSession() {
+    if (!confirm("Démarrer une nouvelle session ? Le journal et la bankroll seront réinitialisés (config conservée).")) return;
+    var cfg = state.config;
+    state.depart = cfg.budget;
+    state.bankroll = cfg.budget;
+    state.miseCourante = cfg.miseUnitaire;
+    state.tours = [];
+    state.locked = null;
+    state.startedAt = Date.now();
+    saveState();
+    render();
+  }
+
+  // ---------- Rendu ----------
+  function syncControls() {
+    document.getElementById("budget").value = state.config.budget;
+    document.getElementById("budgetVal").textContent = state.config.budget;
+    document.getElementById("miseUnitaire").value = state.config.miseUnitaire;
+    document.getElementById("objectifTour").value = state.config.objectifTour;
+    document.getElementById("stopLoss").value = state.config.stopLossPct;
+    document.getElementById("stopWin").value = state.config.stopWinPct;
+    document.getElementById("strategie").value = state.config.strategie;
+    document.getElementById("warnStrat").classList.toggle("show", state.config.strategie === "martingale");
+  }
+
+  function render() {
+    // KPIs
+    var res = state.bankroll - state.depart;
+    document.getElementById("kBankroll").textContent = money(state.bankroll);
+    var kr = document.getElementById("kResultat");
+    kr.textContent = (res >= 0 ? "+" : "") + money(res);
+    kr.style.color = res > 0 ? "var(--vert)" : (res < 0 ? "var(--rouge)" : "var(--text)");
+    document.getElementById("kStopL").textContent = money(seuilStopLoss());
+    document.getElementById("kStopW").textContent = money(seuilStopWin());
+
+    // reco
+    var mise = recommanderMise();
+    document.getElementById("recoMise").textContent = state.locked ? "— (session verrouillée)" : (state.bankroll <= 0 ? "Budget épuisé" : money(mise));
+    document.getElementById("recoStrat").textContent = libelleStrat();
+
+    // verrous
+    var ll = document.getElementById("lockLoss"), lw = document.getElementById("lockWin");
+    ll.classList.toggle("show", state.locked === "loss");
+    lw.classList.toggle("show", state.locked === "win");
+    var blocked = !!state.locked || state.bankroll <= 0;
+    document.getElementById("btnGain").disabled = blocked;
+    document.getElementById("btnPerte").disabled = blocked;
+    document.getElementById("btnAnnuler").disabled = state.tours.length === 0;
+
+    // budget épuisé (sans stop) : message
+    if (state.bankroll <= 0 && !state.locked) {
+      ll.textContent = "🛑 BUDGET ÉPUISÉ — plus rien à miser. Cliquez « Nouvelle session ».";
+      ll.classList.add("show");
+    } else if (state.locked === "loss") {
+      ll.textContent = "🛑 STOP-LOSS ATTEINT — La session est verrouillée. Arrêtez-vous. Cliquez « Nouvelle session » pour repartir.";
+    }
+
+    // journal
+    var tb = document.getElementById("journal");
+    if (!state.tours.length) {
+      tb.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--muted);">Aucun tour enregistré — mode bankroll pure.</td></tr>';
+    } else {
+      var rows = "";
+      for (var i = state.tours.length - 1; i >= 0; i--) {
+        var t = state.tours[i];
+        rows += '<tr><td>' + t.n + '</td><td class="' + (t.type === "gain" ? "t-gain" : "t-perte") + '">' +
+          (t.type === "gain" ? "Gain" : "Perte") + '</td><td>' + money(t.mise) + '</td><td class="' +
+          (t.delta >= 0 ? "t-gain" : "t-perte") + '">' + (t.delta >= 0 ? "+" : "") + money(t.delta) +
+          '</td><td>' + money(t.solde) + '</td></tr>';
+      }
+      tb.innerHTML = rows;
+    }
+
+    dessinerGraphique();
+    renderHistorique(false);
+    renderChaudFroid(0);
+  }
+
+  // ---------- Événements ----------
+  document.getElementById("budget").addEventListener("input", function () {
+    document.getElementById("budgetVal").textContent = this.value;
+  });
+  document.getElementById("strategie").addEventListener("change", function () {
+    document.getElementById("warnStrat").classList.toggle("show", this.value === "martingale");
+  });
+  document.getElementById("btnAppliquer").addEventListener("click", appliquerConfig);
+  document.getElementById("btnGain").addEventListener("click", function () { enregistrerTour("gain"); });
+  document.getElementById("btnPerte").addEventListener("click", function () { enregistrerTour("perte"); });
+  document.getElementById("btnAnnuler").addEventListener("click", annulerDernier);
+  document.getElementById("btnStats").addEventListener("click", calculerStats);
+  document.getElementById("btnHist").addEventListener("click", ajouterHistorique);
+  document.getElementById("btnExport").addEventListener("click", exportJSON);
+  document.getElementById("btnNouvelle").addEventListener("click", nouvelleSession);
+  document.getElementById("btnImport").addEventListener("click", function () { document.getElementById("fileImport").click(); });
+  document.getElementById("fileImport").addEventListener("change", function () {
+    if (this.files && this.files[0]) importJSON(this.files[0]);
+    this.value = "";
+  });
+
+  // Pré-remplit le champ numéros si des stats existent déjà
+  window.addEventListener("resize", function () { dessinerGraphique(); });
+
+  // ---------- Init ----------
+  syncControls();
+  render();
+})();
+</script>
