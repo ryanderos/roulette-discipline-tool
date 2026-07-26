@@ -32,7 +32,7 @@ Ouvrez simplement le site (ou `index.html` en local). Tout tourne côté navigat
 
 ## 🌐 Site en ligne
 
-👉 **https://ryanmonedero7.github.io/roulette-discipline-tool/** _(hébergé sur GitHub Pages)_
+👉 **https://ryanderos.github.io/roulette-discipline-tool/** _(hébergé sur GitHub Pages)_
 
 ## Licence
 
